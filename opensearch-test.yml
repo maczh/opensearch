@@ -1,0 +1,40 @@
+go:
+  data:
+    opensearch:
+      # 节点地址: 支持列表或逗号分隔字符串
+      addresses: ["http://localhost:9200"]
+      # 基本认证 (无认证可省略)
+      username: "admin"
+      password: "admin"
+      # 跳过 TLS 证书校验 (自签证书时使用)
+      insecureSkipVerify: true
+      # 请求超时(秒)
+      requestTimeout: 5
+      # 最大重试次数
+      maxRetries: 3
+      # 压缩请求体
+      compressRequestBody: true
+      # 节点发现间隔(秒), 0 表示关闭
+      discoverNodesInterval: 0
+      # 自定义 CA 证书: 二选一
+      # cacertFile: "/etc/opensearch/ca.pem"
+      # cacert: |
+      #   -----BEGIN CERTIFICATE-----
+      #   ...
+      #   -----END CERTIFICATE-----
+      # 全局自定义请求头
+      # headers:
+      #   X-Custom: "value"
+
+# ---- 多连接示例 (多集群) ----
+# go:
+#   data:
+#     opensearch:
+#       multidb: true
+#       dbNames: "os1,os2"
+#       os1:
+#         addresses: ["http://host1:9200", "http://host1b:9200"]
+#         username: "admin"
+#         password: "admin"
+#       os2:
+#         addresses: ["http://host2:9200"]
