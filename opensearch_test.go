@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -90,6 +91,54 @@ func TestMatchAll(t *testing.T) {
 	q := MatchAll()
 	if _, ok := q["query"]; !ok {
 		t.Fatal("MatchAll missing query")
+	}
+}
+
+func TestUnmarshalHitsNilResponse(t *testing.T) {
+	var docs []struct{}
+	if _, err := UnmarshalHits(nil, &docs); err == nil {
+		t.Fatal("expected nil response error")
+	}
+}
+
+func TestConcurrentLifecycle(t *testing.T) {
+	const workers = 8
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				OpenSearch.Init([]byte(testMultiConfig))
+				_ = OpenSearch.IsMultiDB()
+				_ = OpenSearch.ListConnNames()
+				_, _ = OpenSearch.GetClient("os1")
+				OpenSearch.Close()
+				_, _ = OpenSearch.GetClient("os1")
+			}
+		}()
+	}
+	wg.Wait()
+	OpenSearch.Close()
+}
+
+func TestLifecycleStateIsolation(t *testing.T) {
+	OpenSearch.Init([]byte(testMultiConfig))
+	names := OpenSearch.ListConnNames()
+	if len(names) == 0 {
+		t.Fatal("expected configured connection names")
+	}
+	names[0] = "mutated"
+	if OpenSearch.ListConnNames()[0] == "mutated" {
+		t.Fatal("ListConnNames returned internal storage")
+	}
+
+	OpenSearch.Close()
+	if OpenSearch.IsMultiDB() {
+		t.Fatal("Close must reset multi-db state")
+	}
+	if names := OpenSearch.ListConnNames(); len(names) != 0 {
+		t.Fatalf("Close left connection names: %v", names)
 	}
 }
 

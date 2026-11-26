@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/knadh/koanf"
@@ -24,6 +25,8 @@ import (
 // OpenSearch 是基于官方 opensearch-go/v4 的 MGIN Apache OpenSearch 插件。
 // 支持单连接与多连接, 提供文档 CRUD、批量写入、DSL 检索、聚合、索引管理与集群健康检查。
 type openSearch struct {
+	mu       sync.RWMutex
+	checkMu  sync.Mutex
 	client   *opensearchapi.Client
 	clients  map[string]*opensearchapi.Client
 	multi    bool
@@ -39,75 +42,88 @@ var logger = gologger.GetLogger()
 
 // Init 解析 koanf 配置(go.data.opensearch*), 创建单连接或多连接客户端。
 func (m *openSearch) Init(opensearchConfigData []byte) {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
+	m.init(opensearchConfigData)
+}
+
+// init 在生命周期锁已持有时初始化连接。
+func (m *openSearch) init(opensearchConfigData []byte) {
 	if len(opensearchConfigData) == 0 {
 		logger.Error("OpenSearch 配置为空")
 		return
 	}
-	m.confData = opensearchConfigData
-	m.conf = koanf.New(".")
-	if err := m.conf.Load(rawbytes.Provider(opensearchConfigData), yaml.Parser()); err != nil {
+	conf := koanf.New(".")
+	if err := conf.Load(rawbytes.Provider(opensearchConfigData), yaml.Parser()); err != nil {
 		logger.Error("OpenSearch 配置格式解析错误: " + err.Error())
-		m.conf = nil
 		return
 	}
-	m.multi = false
-	if m.conf.Exists("go.data.opensearch.multidb") && m.conf.Bool("go.data.opensearch.multidb") {
-		m.multi = true
-		m.clients = make(map[string]*opensearchapi.Client)
-		m.conns = make([]string, 0)
-		names := strings.Split(m.conf.String("go.data.opensearch.dbNames"), ",")
+	multi := conf.Exists("go.data.opensearch.multidb") && conf.Bool("go.data.opensearch.multidb")
+	var client *opensearchapi.Client
+	clients := make(map[string]*opensearchapi.Client)
+	conns := make([]string, 0)
+	if multi {
+		names := strings.Split(conf.String("go.data.opensearch.dbNames"), ",")
 		for _, name := range names {
 			name = strings.TrimSpace(name)
 			if name == "" {
 				continue
 			}
-			cli, err := m.newClient("go.data.opensearch." + name)
+			cli, err := newClient(conf, "go.data.opensearch."+name)
 			if err != nil {
 				logger.Error(name + " opensearch 客户端创建失败: " + err.Error())
 				continue
 			}
-			m.clients[name] = cli
-			m.conns = append(m.conns, name)
+			clients[name] = cli
+			conns = append(conns, name)
 		}
 	} else {
-		cli, err := m.newClient("go.data.opensearch")
+		var err error
+		client, err = newClient(conf, "go.data.opensearch")
 		if err != nil {
 			logger.Error("OpenSearch 客户端创建失败: " + err.Error())
 			return
 		}
-		m.client = cli
 	}
+	m.mu.Lock()
+	oldClient, oldClients := m.client, m.clients
+	m.client, m.clients, m.multi, m.conf, m.confData, m.conns = client, clients, multi, conf, append([]byte(nil), opensearchConfigData...), conns
+	m.mu.Unlock()
+	closeClient(oldClient)
+	closeClients(oldClients)
 }
 
-// newClient 从配置 block 构造 opensearchapi.Client。
-func (m *openSearch) newClient(prefix string) (*opensearchapi.Client, error) {
-	cfg := osgo.Config{
-		Addresses:           m.addresses(prefix),
-		Username:            m.conf.String(prefix + ".username"),
-		Password:            m.conf.String(prefix + ".password"),
-		InsecureSkipVerify:  m.conf.Bool(prefix + ".insecureSkipVerify"),
-		CompressRequestBody: m.conf.Bool(prefix + ".compressRequestBody"),
-		DisableRetry:        m.conf.Bool(prefix + ".disableRetry"),
+func newClient(conf *koanf.Koanf, prefix string) (*opensearchapi.Client, error) {
+	if conf == nil {
+		return nil, errors.New("opensearch: configuration is not initialized")
 	}
-	if to := m.conf.Int(prefix + ".requestTimeout"); to > 0 {
+	cfg := osgo.Config{
+		Addresses:           addresses(conf, prefix),
+		Username:            conf.String(prefix + ".username"),
+		Password:            conf.String(prefix + ".password"),
+		InsecureSkipVerify:  conf.Bool(prefix + ".insecureSkipVerify"),
+		CompressRequestBody: conf.Bool(prefix + ".compressRequestBody"),
+		DisableRetry:        conf.Bool(prefix + ".disableRetry"),
+	}
+	if to := conf.Int(prefix + ".requestTimeout"); to > 0 {
 		cfg.RequestTimeout = time.Duration(to) * time.Second
 	}
-	if mr := m.conf.Int(prefix + ".maxRetries"); mr > 0 {
+	if mr := conf.Int(prefix + ".maxRetries"); mr > 0 {
 		cfg.MaxRetries = mr
 	}
-	if d := m.conf.Int(prefix + ".discoverNodesInterval"); d > 0 {
+	if d := conf.Int(prefix + ".discoverNodesInterval"); d > 0 {
 		cfg.DiscoverNodesInterval = time.Duration(d) * time.Second
 	}
-	if f := m.conf.String(prefix + ".cacertFile"); f != "" {
+	if f := conf.String(prefix + ".cacertFile"); f != "" {
 		if b, err := os.ReadFile(f); err == nil {
 			cfg.CACert = b
 		} else {
 			logger.Error("读取 cacertFile 失败: " + err.Error())
 		}
-	} else if pem := m.conf.String(prefix + ".cacert"); pem != "" {
+	} else if pem := conf.String(prefix + ".cacert"); pem != "" {
 		cfg.CACert = []byte(pem)
 	}
-	if h := m.conf.Get(prefix + ".headers"); h != nil {
+	if h := conf.Get(prefix + ".headers"); h != nil {
 		if hm, ok := h.(map[string]interface{}); ok && len(hm) > 0 {
 			hdr := http.Header{}
 			for k, v := range hm {
@@ -121,9 +137,19 @@ func (m *openSearch) newClient(prefix string) (*opensearchapi.Client, error) {
 
 // addresses 读取节点地址, 支持列表或逗号分隔字符串, 缺省 http://localhost:9200。
 func (m *openSearch) addresses(prefix string) []string {
-	raw := m.conf.Strings(prefix + ".addresses")
+	m.mu.RLock()
+	conf := m.conf
+	m.mu.RUnlock()
+	return addresses(conf, prefix)
+}
+
+func addresses(conf *koanf.Koanf, prefix string) []string {
+	if conf == nil {
+		return []string{"http://localhost:9200"}
+	}
+	raw := conf.Strings(prefix + ".addresses")
 	if len(raw) == 0 {
-		if s := m.conf.String(prefix + ".addresses"); s != "" {
+		if s := conf.String(prefix + ".addresses"); s != "" {
 			raw = []string{s}
 		}
 	}
@@ -143,55 +169,83 @@ func (m *openSearch) addresses(prefix string) []string {
 
 // Close 关闭所有连接。
 func (m *openSearch) Close() {
-	if m.multi {
-		for k, cli := range m.clients {
-			if cli != nil {
-				_ = cli.Client.Close()
-			}
-			delete(m.clients, k)
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
+
+	m.mu.Lock()
+	client, clients := m.client, m.clients
+	m.client, m.clients, m.conns, m.conf, m.confData = nil, nil, nil, nil, nil
+	m.multi = false
+	m.mu.Unlock()
+	closeClient(client)
+	closeClients(clients)
+}
+
+func closeClient(cli *opensearchapi.Client) {
+	if cli != nil && cli.Client != nil {
+		if err := cli.Client.Close(); err != nil {
+			logger.Error("关闭 OpenSearch 客户端失败: " + err.Error())
 		}
-	} else if m.client != nil {
-		_ = m.client.Client.Close()
-		m.client = nil
+	}
+}
+
+func closeClients(clients map[string]*opensearchapi.Client) {
+	for _, cli := range clients {
+		closeClient(cli)
 	}
 }
 
 // Check 健康检查; 任一连接失败则重建所有连接。
 func (m *openSearch) Check() error {
-	if m.multi {
-		healthy := len(m.clients) > 0
-		for _, cli := range m.clients {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m.mu.RLock()
+	multi, client, clients, confData := m.multi, m.client, m.clients, append([]byte(nil), m.confData...)
+	m.mu.RUnlock()
+	if multi {
+		healthy := len(clients) > 0
+		for _, cli := range clients {
 			if cli == nil {
 				healthy = false
 				break
 			}
-			if _, err := cli.Info(context.Background(), &opensearchapi.InfoReq{}); err != nil {
+			if _, err := cli.Info(ctx, &opensearchapi.InfoReq{}); err != nil {
 				healthy = false
 				break
 			}
 		}
 		if !healthy {
-			m.Close()
-			m.Init(m.confData)
-			if len(m.clients) == 0 {
+			m.init(confData)
+			m.mu.RLock()
+			connected := len(m.clients) > 0
+			m.mu.RUnlock()
+			if !connected {
 				return errors.New("opensearch connection error")
 			}
 		}
 		return nil
 	}
-	if m.client == nil {
-		m.Init(m.confData)
+	if client == nil {
+		m.init(confData)
+		m.mu.RLock()
+		client = m.client
+		m.mu.RUnlock()
 	}
-	if m.client == nil {
+	if client == nil {
 		return errors.New("opensearch connection error")
 	}
-	if _, err := m.client.Info(context.Background(), &opensearchapi.InfoReq{}); err != nil {
-		m.Close()
-		m.Init(m.confData)
-		if m.client == nil {
+	if _, err := client.Info(ctx, &opensearchapi.InfoReq{}); err != nil {
+		m.init(confData)
+		m.mu.RLock()
+		client = m.client
+		m.mu.RUnlock()
+		if client == nil {
 			return errors.New("opensearch connection error")
 		}
-		if _, err := m.client.Info(context.Background(), &opensearchapi.InfoReq{}); err != nil {
+		if _, err := client.Info(ctx, &opensearchapi.InfoReq{}); err != nil {
 			return errors.New("opensearch connection error")
 		}
 	}
@@ -200,6 +254,8 @@ func (m *openSearch) Check() error {
 
 // resolve 按 tag 选择连接 (多连接模式下 tag 为连接名)。
 func (m *openSearch) resolve(tag ...string) (*opensearchapi.Client, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.multi {
 		name := ""
 		if len(tag) > 0 {
@@ -232,12 +288,16 @@ func (m *openSearch) Client(tag ...string) (*opensearchapi.Client, error) {
 
 // IsMultiDB 是否多连接模式。
 func (m *openSearch) IsMultiDB() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.multi
 }
 
 // ListConnNames 返回多连接模式下的连接名列表。
 func (m *openSearch) ListConnNames() []string {
-	return m.conns
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.conns...)
 }
 
 // Ping 探测服务可用性。
@@ -299,7 +359,9 @@ func WithTimeout(d time.Duration) DocOption { return func(o *docOptions) { o.tim
 func applyDocOptions(opts []DocOption) docOptions {
 	o := docOptions{}
 	for _, fn := range opts {
-		fn(&o)
+		if fn != nil {
+			fn(&o)
+		}
 	}
 	return o
 }
@@ -350,6 +412,9 @@ func (m *openSearch) Get(tag, index, docID string, out interface{}) (bool, error
 	if err != nil {
 		return false, err
 	}
+	if resp == nil {
+		return false, errors.New("opensearch: document get response is nil")
+	}
 	if !resp.Found {
 		return false, nil
 	}
@@ -370,6 +435,9 @@ func (m *openSearch) GetSource(tag, index, docID string) (json.RawMessage, bool,
 	resp, err := cli.Document.Get(context.Background(), opensearchapi.DocumentGetReq{Index: index, DocumentID: docID})
 	if err != nil {
 		return nil, false, err
+	}
+	if resp == nil {
+		return nil, false, errors.New("opensearch: document get response is nil")
 	}
 	if !resp.Found {
 		return nil, false, nil
@@ -484,7 +552,9 @@ func WithTrackTotalHits(v interface{}) SearchOption {
 func applySearchOptions(opts []SearchOption) searchOptions {
 	o := searchOptions{}
 	for _, fn := range opts {
-		fn(&o)
+		if fn != nil {
+			fn(&o)
+		}
 	}
 	return o
 }
@@ -531,6 +601,9 @@ func (m *openSearch) SearchInto(tag string, indices []string, query interface{},
 
 // UnmarshalHits 将检索命中的 _source 反序列化到切片 out, 返回解析条数。
 func UnmarshalHits(resp *opensearchapi.SearchResp, out interface{}) (int64, error) {
+	if resp == nil {
+		return 0, errors.New("opensearch: search response is nil")
+	}
 	rv := reflect.ValueOf(out)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
 		return 0, errors.New("opensearch: out must be a non-nil pointer to slice")
@@ -578,6 +651,9 @@ func (m *openSearch) Count(tag string, indices []string, query interface{}) (int
 	resp, err := cli.Indices.Count(context.Background(), &opensearchapi.IndicesCountReq{Indices: indices, Body: body})
 	if err != nil {
 		return 0, err
+	}
+	if resp == nil {
+		return 0, errors.New("opensearch: count response is nil")
 	}
 	return resp.Count, nil
 }
@@ -630,6 +706,9 @@ func (m *openSearch) IndexExists(tag, index string) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	if resp == nil {
+		return false, errors.New("opensearch: index exists response is nil")
 	}
 	return resp != nil && resp.StatusCode == http.StatusOK, nil
 }
